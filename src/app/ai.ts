@@ -127,6 +127,14 @@ function prompt(messages: ReadonlyArray<AiMessage>) {
   };
 }
 
+// /ask searches the web. Grok models also search X through xAI's native
+// search, which is where fan ports, leaks and community news show up first.
+export function askSearchPlugin(model: string) {
+  return model.startsWith("x-ai/")
+    ? { engine: "native" as const, id: "web" as const, max_results: 20, x_search: {} }
+    : { id: "web" as const, max_results: 20 };
+}
+
 export class Ai {
   private readonly based: OpenRouterProvider | undefined;
   private readonly openrouter: OpenRouterProvider | undefined;
@@ -359,7 +367,7 @@ export class Ai {
     return this.provider()(id, {
       ...(options.extraBody === undefined ? {} : { extraBody: { ...options.extraBody } }),
       ...(command === "ask"
-        ? { plugins: [{ id: "web" as const, max_results: 20 }] }
+        ? { plugins: [askSearchPlugin(id)] }
         : {}),
       ...(command === "ask" && reasoning !== "none"
         ? { reasoning: { effort: reasoning } }
