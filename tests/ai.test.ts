@@ -33,13 +33,16 @@ async function allow(database: Awaited<ReturnType<typeof fixture>>["database"], 
 }
 
 test.each(["x-ai/grok-4.3", "anthropic/claude-haiku-5.5"])(
-  "ask enables web search and streams %s into Telegram",
+  "ask enables web search (and X search for Grok) and streams %s into Telegram",
   async (model) => {
     const send: Fetch = async (_input, init) => {
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
       expect(body.model).toBe(model);
       expect(body.stream).toBe(true);
-      expect(body.plugins).toEqual([{ id: "web", max_results: 20 }]);
+      // Grok also searches X through xAI's native search.
+      expect(body.plugins).toEqual([model.startsWith("x-ai/")
+        ? { engine: "native", id: "web", max_results: 20, x_search: {} }
+        : { id: "web", max_results: 20 }]);
       expect(body.reasoning).toEqual({ effort: "high" });
       const messages = JSON.stringify(body.messages);
       expect(messages).toContain("Telegram Rich Markdown");
