@@ -25,7 +25,7 @@ const defaultModels = {
   search: "openrouter/deepseek/deepseek-v4.1-flash-1017",
   song: "openrouter/x-ai/grok-4.3",
   tldr: "openrouter/google/gemini-3-flash-preview",
-  tr: "google/gemini-2.5-flash",
+  tr: "openrouter/microsoft/mai-transcribe-2.5",
   video: "openrouter/bytedance/seedance-2.0-mini",
 } as const;
 
@@ -92,7 +92,7 @@ export function getThinking(dependencies: AppDependencies) {
 
 function modelCommand(dependencies: AppDependencies): CommandDefinition {
   return {
-    description: `Set AI models for commands: ${modelCommands.join(", ")}.`,
+    description: `Set AI models for commands: ${modelCommands.join(", ")}. For /tr, use an OpenRouter speech-to-text model.`,
     example: "/model ask openrouter/x-ai/grok-4.3",
     names: ["model"],
     run: Effect.fn("modelSettings")(function* (match) {

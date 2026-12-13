@@ -122,19 +122,26 @@ function silentWav(): Uint8Array {
   return bytes;
 }
 
-test("tr command downloads audio, transcodes it, and sends the transcript", async () => {
-  let audioInput = "";
-  const send: Fetch = async (_input, init) => {
+test.each(["convert", "instructions", "unavailable", "rejected"])("tr voice reply: %s", async (scenario) => {
+  const models: string[] = [];
+  const source = scenario === "convert" ? silentWav() : Buffer.from("OggS-test");
+  const send: Fetch = async (input, init) => {
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
-    const audio = body.messages?.flatMap((message: { readonly content?: unknown }) =>
-      Array.isArray(message.content) ? message.content : []
-    ).find((part: { readonly input_audio?: { readonly data?: string } }) =>
-      part.input_audio?.data !== undefined
-    );
-    audioInput = audio?.input_audio?.data ?? "";
-    return openRouterText("The speaker asks for a camera recommendation.");
+    if (String(input).endsWith("/chat/completions")) {
+      expect(JSON.stringify(body.messages)).toContain("Summarize");
+      expect(JSON.stringify(body.messages)).toContain("camera recommendation");
+      return openRouterText("Summary: camera advice");
+    }
+    expect(String(input)).toBe("https://openrouter.ai/api/v1/audio/transcriptions");
+    models.push(body.model);
+    const audio = Buffer.from(body.input_audio.data, "base64");
+    expect(body.input_audio.format).toBe(scenario === "convert" ? "wav" : "ogg");
+    if (scenario === "convert") expect(audio.subarray(0, 4).toString()).toBe("RIFF");
+    else expect(audio).toEqual(Buffer.from(source));
+    if (scenario === "unavailable" && models.length === 1) return Response.json({}, { status: 404 });
+    if (scenario === "rejected") return Response.json({ error: "private data" }, { status: 400 });
+    return Response.json({ text: "The speaker asks for a camera recommendation." });
   };
-  const source = silentWav();
   const config = {
     ...testConfig({ openrouterApiKey: "openrouter-test" }),
     admins: new Set<string>(),
@@ -154,7 +161,7 @@ test("tr command downloads audio, transcodes it, and sends the transcript", asyn
     "INSERT INTO command_whitelist (command, whitelist_type, whitelist_id) VALUES ('tr', 'chat', ?)",
     [-1007],
   ));
-  const base = commandUpdate("/tr", 1_003);
+  const base = commandUpdate(scenario === "instructions" ? "/tr Summarize" : "/tr", 1_003);
   if (base.message === undefined) throw new Error("Expected command message");
   const update: Update = {
     ...base,
@@ -177,16 +184,26 @@ test("tr command downloads audio, transcodes it, and sends the transcript", asyn
 
   try {
     await app.run(bot.handler(update));
+    const stats = await Effect.runPromise(database.one("SELECT status, error_message FROM command_stats WHERE command = 'tr'"));
+    expect(models).toEqual(scenario === "unavailable"
+      ? ["microsoft/mai-transcribe-2.5", "openai/whisper-large-v3-turbo"] : ["microsoft/mai-transcribe-2.5"]);
+    if (scenario === "rejected") {
+      expect(stats?.["status"]).toBe("failed");
+      expect(stats?.["error_message"]).toContain("HTTP 400");
+      expect(stats?.["error_message"]).not.toContain("private data");
+      expect(JSON.stringify(fake.requests)).toContain("Transcription failed");
+      return;
+    }
+    expect(stats?.["status"]).toBe("completed");
   } finally {
     await app.close();
     database.close();
   }
 
-  expect(Buffer.from(audioInput, "base64").subarray(0, 4).toString()).toBe("RIFF");
   const reply = fake.requests.find((request) => request.method === "sendRichMessage");
   expect(reply?.params).toMatchObject({
     rich_message: {
-      markdown: expect.stringContaining("camera recommendation"),
+      markdown: expect.stringContaining(scenario === "instructions" ? "Summary: camera advice" : "camera recommendation"),
     },
   });
 });

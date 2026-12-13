@@ -12,6 +12,7 @@ import { transcodeToWav } from "../app/audio.ts";
 import {
   answer,
   type CommandDefinition,
+  CommandFailure,
   usage,
 } from "../app/command.ts";
 import { rowString } from "../app/database.ts";
@@ -173,47 +174,25 @@ function transcribeCommand(ai: Ai): CommandDefinition {
     run: Effect.fn("transcribe")(function* (match) {
       const replied = match.message.replyToMessage;
       const media = replied === undefined ? undefined : messageMedia(replied);
-      const audio = media?.type === "voice"
-        ? { fileId: media.voice.fileId, mimeType: media.voice.mimeType ?? "audio/ogg", source: "voice message" }
-        : media?.type === "audio"
-        ? { fileId: media.audio.fileId, mimeType: media.audio.mimeType ?? "audio/mpeg", source: "audio file" }
-        : media?.type === "document" && media.document.mimeType?.startsWith("audio/") === true
-        ? { fileId: media.document.fileId, mimeType: media.document.mimeType, source: "audio document" }
+      const audio = media?.type === "voice" ? media.voice
+        : media?.type === "audio" ? media.audio
+        : media?.type === "document" && media.document.mimeType?.startsWith("audio/") ? media.document
         : undefined;
       if (audio === undefined) return yield* usage(match.message, definition);
       const bytes = yield* downloadFile({ fileId: audio.fileId });
-      const extension = audio.mimeType.includes("mpeg") ? ".mp3" : ".ogg";
-      const wav = yield* transcodeToWav(bytes, extension).pipe(
-        Effect.catch(() => answer(match.message, "I couldn't process that audio.").pipe(
-          Effect.as(undefined),
-        )),
+      const ogg = Buffer.from(bytes.subarray(0, 4)).toString() === "OggS";
+      const input = ogg ? bytes : yield* transcodeToWav(bytes, audio.mimeType?.includes("mpeg") ? ".mp3" : ".ogg").pipe(
+        Effect.mapError(() => new CommandFailure("I couldn't process that audio.", "Audio conversion failed")),
       );
-      if (wav === undefined) return;
-      const instruction = match.argText.length === 0
-        ? "Transcribe this audio. Begin immediately without commentary and keep it readable for Telegram."
-        : match.argText;
-      const transcript = yield* ai.complete("tr", [
+      const transcript = yield* ai.transcribe(input, ogg ? "ogg" : "wav").pipe(
+        Effect.mapError((error) => new CommandFailure("Transcription failed. Please try again.", error.description)),
+      );
+      const result = match.argText.length === 0 ? transcript : yield* ai.complete("tldr", [
         { content: richMarkdownPrompt, role: "system" },
-        {
-          content: [
-            { text: `You are transcribing a ${audio.source}. ${instruction}`, type: "text" },
-            {
-              data: wav,
-              mediaType: "audio/wav",
-              type: "file",
-            },
-          ],
-          role: "user",
-        },
-      ]).pipe(Effect.catch(() => answer(
-        match.message,
-        "Transcription failed. Please try again.",
-      ).pipe(Effect.as(undefined))));
-      if (transcript === undefined) return;
-      if (transcript.trim().length === 0) {
-        return yield* answer(match.message, "No transcript was returned. Please try again.");
-      }
-      yield* replyRich(match.message, transcript.trim(), {
+        { content: `Apply these instructions to the transcript: ${match.argText}`, role: "user" },
+        { content: `Transcript:\n${transcript}`, role: "user" },
+      ]).pipe(Effect.catch(() => Effect.succeed(transcript)));
+      yield* replyRich(match.message, result.trim() || transcript, {
         documentName: "transcript.txt",
       });
     }),
