@@ -167,6 +167,42 @@ export class Ai {
         });
   }
 
+  transcribe(bytes: Uint8Array, format: "ogg" | "wav") {
+    const { api } = this.dependencies.config;
+    const url = `${api.openrouterBaseUrl ?? "https://openrouter.ai/api/v1"}/audio/transcriptions`;
+    const input_audio = { data: Buffer.from(bytes).toString("base64"), format };
+    const fallback = "openai/whisper-large-v3-turbo";
+    const request = (model: string) => this.dependencies.http.json(
+      "OpenRouter transcription",
+      url,
+      Schema.Struct({ text: Schema.optionalKey(Schema.String) }),
+      {
+        body: JSON.stringify({ input_audio, model }),
+        headers: { authorization: `Bearer ${api.openrouterApiKey}`, "content-type": "application/json" },
+        method: "POST",
+      },
+    ).pipe(Effect.mapError(() => new AiError({
+      description: `${model}: invalid response or network failure`, operation: "transcribe",
+    })));
+    const dependencies = this.dependencies;
+    return Effect.gen(function* () {
+      let model = normalizeModelName(yield* getModel(dependencies, "tr"));
+      let response = yield* request(model);
+      if (model !== fallback && (response.status === 404 || response.status === 429 || response.status >= 500)) {
+        yield* Effect.logWarning(`Transcription ${model}: HTTP ${response.status}; retrying with ${fallback}`);
+        model = fallback;
+        response = yield* request(model);
+      }
+      const text = response.data.text?.trim();
+      if (response.status !== 200 || !text) {
+        return yield* new AiError({
+          description: `${model}: HTTP ${response.status}, no usable transcript`, operation: "transcribe",
+        });
+      }
+      return text;
+    });
+  }
+
   complete(
     command: ModelCommand,
     messages: ReadonlyArray<AiMessage>,
