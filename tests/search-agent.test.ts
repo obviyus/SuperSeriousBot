@@ -8,7 +8,7 @@ import { Effect } from "telly";
 import { FakeBotApiReply } from "telly/testing";
 
 import type { AppConfig } from "../src/app/config.ts";
-import { answerSearch, checkQuery, renderAnswer, reviewResearch, runQuery } from "../src/features/search-agent.ts";
+import { answerSearch, checkQuery, renderAnswer, reviewResearch, runQuery, wrapUpMilliseconds } from "../src/features/search-agent.ts";
 import { searchStorePath, syncSearchStores } from "../src/features/search-store.ts";
 import { commandUpdate, fixture, sentMessage, testConfig } from "./harness.ts";
 
@@ -212,13 +212,17 @@ test("active members are regular recent posters still in the group", async () =>
 
 test("search agent runs Pi with only the sql and answer tools and cites only returned messages", async () => {
   const openRouter = fakeOpenRouter([
-    [{ input: { sql: "SELECT m.message_id, m.text FROM messages_fts f JOIN messages m ON m.message_id = f.rowid WHERE messages_fts MATCH 'hero*' AND m.user_id = 7" }, name: "sql" }],
+    [{ input: { queries: ["SELECT m.message_id, m.text FROM messages_fts f JOIN messages m ON m.message_id = f.rowid WHERE messages_fts MATCH 'hero*' AND m.user_id = 7"] }, name: "sql" }],
     // A thin first answer is refused, so the agent keeps digging.
     [{ input: { answer: "Nobody.", citations: [100], findings: [{ message_ids: [100], note: "Nathu: hero worship is cringe" }] }, name: "answer" }],
-    [{ input: { sql: "SELECT message_id, text FROM messages WHERE message_id BETWEEN 90 AND 110" }, name: "sql" }],
-    [{ input: { sql: "SELECT message_id, text FROM messages WHERE user_id = 8" }, name: "sql" }],
-    [{ input: { sql: "SELECT message_id, text FROM messages ORDER BY message_id LIMIT 5" }, name: "sql" }],
-    [{ input: { sql: "SELECT topic FROM lore" }, name: "sql" }],
+    // One batch runs in parallel; each query in it counts toward the research gate.
+    [{ input: { queries: [
+      "SELECT message_id, text FROM messages WHERE message_id BETWEEN 90 AND 110",
+      "SELECT message_id, text FROM messages WHERE user_id = 8",
+      "SELECT nope FROM nowhere",
+      "SELECT message_id, text FROM messages ORDER BY message_id LIMIT 5",
+      "SELECT topic FROM lore",
+    ] }, name: "sql" }],
     [{ input: {
       answer: "Nobody. Nathu thinks hero worship is cringe.",
       citations: [100, 999],
@@ -242,6 +246,14 @@ test("search agent runs Pi with only the sql and answer tools and cites only ret
     expect(openRouter.bodies[0]).toContain("who is nathu's hero");
     expect(openRouter.bodies[1]).toContain("hero worship is always cringe to me");
     expect(openRouter.bodies[2]).toContain("Not sent: you ran 1 queries");
+    // Results come back in order, a failing query does not sink the batch.
+    const sent = JSON.parse(openRouter.bodies[3] ?? "{}") as { messages: Array<{ content: string | null; role: string }> };
+    const batch = JSON.parse(sent.messages.at(-1)?.content ?? "[]") as Array<{ error?: string; query: string; rows?: Array<Record<string, unknown>> }>;
+    expect(batch.map((result) => result.query.slice(0, 20))).toEqual([
+      "SELECT message_id, t", "SELECT message_id, t", "SELECT nope FROM now", "SELECT message_id, t", "SELECT topic FROM lo",
+    ]);
+    expect(batch[2]?.error).toContain("no such table: nowhere");
+    expect(batch[4]?.rows).toEqual([{ topic: "no-heroes" }]);
     expect(openRouter.bodies.join("\n")).not.toContain("OPTED OUT");
     expect(result.citations).toEqual([100]);
     expect(result.answer).toContain("Nobody. Nathu thinks hero worship is cringe.");
@@ -253,9 +265,43 @@ test("search agent runs Pi with only the sql and answer tools and cites only ret
   }
 });
 
+test("after the wrap-up time the sql tool tells the agent to answer, without blocking queries", async () => {
+  const openRouter = fakeOpenRouter([
+    [{ input: { queries: ["SELECT message_id FROM messages WHERE message_id = 98"] }, name: "sql" }],
+    [{ input: { queries: ["SELECT message_id FROM messages WHERE message_id = 100"] }, name: "sql" }],
+    [{ input: { answer: "Nathu.", citations: [100], findings: [] }, name: "answer" }],
+    [{ input: { answer: "Nathu.", citations: [100], findings: [] }, name: "answer" }],
+    [{ input: { answer: "Nathu.", citations: [100], findings: [] }, name: "answer" }],
+  ]);
+  const { app, database, dependencies } = await fixture(async () => new Response("{}"), [], config(openRouter.url));
+  await seed(database);
+  // Start, first batch, then a batch past the wrap-up time.
+  const clock = [0, 1_000, wrapUpMilliseconds + 5_000];
+  try {
+    await Effect.runPromise(syncSearchStores(dependencies));
+    await Effect.runPromise(answerSearch(
+      { ...dependencies, monotonicMilliseconds: () => clock.shift() ?? wrapUpMilliseconds + 5_000 },
+      "who is nathu", -1007, searchStorePath(state, -1007),
+    ));
+    const toolResult = (index: number) => {
+      const body = JSON.parse(openRouter.bodies[index] ?? "{}") as { messages: Array<{ content: string | null }> };
+      return JSON.parse(body.messages.at(-1)?.content ?? "null") as unknown;
+    };
+    expect(toolResult(1)).toEqual([{ query: "SELECT message_id FROM messages WHERE message_id = 98", rows: [{ message_id: 98 }] }]);
+    expect(toolResult(2)).toEqual({
+      note: "50s in and the group is waiting. Answer now with what you have unless one specific check is still missing. If the history does not show something, say so in the answer; never fill the gap.",
+      results: [{ query: "SELECT message_id FROM messages WHERE message_id = 100", rows: [{ message_id: 100 }] }],
+    });
+  } finally {
+    openRouter.server.stop(true);
+    await app.close();
+    database.close();
+  }
+});
+
 test("search command syncs the chat copy, replies with the agent answer and logs it", async () => {
   const openRouter = fakeOpenRouter([
-    [{ input: { sql: "SELECT message_id, text FROM messages ORDER BY message_id DESC LIMIT 5" }, name: "sql" }],
+    [{ input: { queries: ["SELECT message_id, text FROM messages ORDER BY message_id DESC LIMIT 5"] }, name: "sql" }],
     // Thin research is refused twice, then accepted so a search always ends.
     [{ input: { answer: "Nathu just posted a new hero line.", citations: [160], findings: [] }, name: "answer" }],
     [{ input: { answer: "Nathu just posted a new hero line.", citations: [160], findings: [] }, name: "answer" }],

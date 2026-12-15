@@ -17,6 +17,9 @@ const timeoutMilliseconds = 300_000;
 // A runaway query (a window over every message, say) would otherwise eat the
 // whole search; the agent gets an error back and can try a cheaper query.
 const queryTimeoutMilliseconds = 30_000;
+// Research has no hard limit, but past this the sql tool reminds the agent
+// that someone is waiting; without it the agent kept searching for minutes.
+export const wrapUpMilliseconds = 45_000;
 
 export function excludedUserIds(dependencies: AppDependencies) {
   const usernames = [...dependencies.config.searchExcludedUsers];
@@ -65,7 +68,14 @@ export function runQuery(path: string, sql: string, signal?: AbortSignal): Promi
   });
 }
 
-const Sql = Schema.Struct({ sql: Schema.String.annotate({ description: "One read-only SQLite query." }) });
+// Every model turn costs seconds, so the agent sends its independent queries
+// together; they run in parallel and come back in order.
+export const maximumBatch = 8;
+const Sql = Schema.Struct({
+  queries: Schema.Array(Schema.String).check(Schema.isMinLength(1), Schema.isMaxLength(maximumBatch)).annotate({
+    description: `1 to ${maximumBatch} independent read-only SQLite queries, run in parallel. Results come back in the same order.`,
+  }),
+});
 // The answer tool refuses thin research, so no model can answer off its first
 // search hit. A pick needs several grounded findings from several queries;
 // "I don't know" needs a real attempt. After two refusals it accepts anyway.
@@ -111,7 +121,7 @@ How to work:
 - Each member or rankings: cover everyone in active_members. Search lore and messages for each person so every line has something specific, not just their profile.
 - Creative writing: mine lore and quotes first, then write the piece around real details.
 - The prompt lists your recent answers. They are not a source: never reuse their picks, jokes or receipts. If a question repeats, find a different angle with fresh receipts; the group is bored of repeats, so spread picks around the group.
-Research like an investigator, not a search box. The first hit is rarely the best answer: run several searches with different wordings before deciding, read around the promising hits, check what others say, and compare rivals. Expect eight to fifteen queries for most questions; the answer tool refuses fewer than ${research.minimumQueries} queries or fewer than ${research.minimumFindings} grounded findings. For roundups, keep it to a handful of broad queries (all profiles at once, one lore_fts search with every name OR-ed, per-member samples filtered by user_id), never a window or random sort over all messages. Always select message_id when reading messages.
+Research like an investigator, not a search box. The first hit is rarely the best answer: run several searches with different wordings before deciding, read around the promising hits, check what others say, and compare rivals. Expect eight to fifteen queries for most questions, sent in batches: each sql call takes a list, and every call is a slow round trip, so put every query you can already write into one call (usually four to eight: the wordings, stems, Hinglish, lore and rival candidates together), then one or two follow-up batches to read around hits. Most questions need three or four sql calls, roundups up to six. Never send a batch of one when you know more you want to check. Stop when you have a pick, its best receipt and the rivals you compared: more searching rarely changes the answer and the group is waiting. The answer tool refuses fewer than ${research.minimumQueries} queries or fewer than ${research.minimumFindings} grounded findings. For roundups, keep it to a handful of broad queries (all profiles at once, one lore_fts search with every name OR-ed, per-member samples filtered by user_id), never a window or random sort over all messages. Always select message_id when reading messages.
 
 How to answer:
 - Short and tight. Research wide, then show only the single best receipt and stop: the group wants a punchline, not a case file. A runner-up is a few words at most. No bullets or extra paragraphs for a single pick. Roundups: one short line per member with one quote fragment, no intro or outro. The right length:
@@ -144,6 +154,7 @@ export const answerSearch = Effect.fn("answerSearch")(function* (
   let finished: typeof Answer.Type | undefined;
   let queries = 0;
   let refusals = 0;
+  const started = dependencies.monotonicMilliseconds();
 
   const tools = {
     answer: tool({
@@ -160,15 +171,21 @@ export const answerSearch = Effect.fn("answerSearch")(function* (
       inputSchema: standardSchema(Answer),
     }),
     sql: tool({
-      description: `Run one read-only SQLite query over this group's history.\n\n${schemaGuide}`,
+      description: `Run read-only SQLite queries over this group's history. Send every query you can already write in one call: each call is a slow round trip.\n\n${schemaGuide}`,
       execute: async (input: typeof Sql.Type) => {
-        const result = await runQuery(storePath, input.sql, searchSignal);
-        queries += 1;
-        for (const row of result.rows ?? []) {
-          const id = row["message_id"];
-          if (typeof id === "number") seen.add(id);
+        const results = await Promise.all(input.queries.map((sql) => runQuery(storePath, sql, searchSignal)));
+        queries += results.length;
+        for (const result of results) {
+          for (const row of result.rows ?? []) {
+            const id = row["message_id"];
+            if (typeof id === "number") seen.add(id);
+          }
         }
-        return result;
+        const labelled = results.map((result, index) => ({ query: input.queries[index], ...result }));
+        const elapsed = dependencies.monotonicMilliseconds() - started;
+        return elapsed < wrapUpMilliseconds
+          ? labelled
+          : { note: `${Math.round(elapsed / 1_000)}s in and the group is waiting. Answer now with what you have unless one specific check is still missing. If the history does not show something, say so in the answer; never fill the gap.`, results: labelled };
       },
       inputSchema: standardSchema(Sql),
     }),
